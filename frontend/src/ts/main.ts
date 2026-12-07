@@ -8,6 +8,7 @@ import Detail from "./Detail";
 import Hash from "./Hash";
 import {init as ItemsInit} from "./Items";
 import {init as LocalesInit} from "./Locales";
+import {init as LogsInit} from "./Logs";
 import Realms from "./Realms";
 import {init as ScanInit} from "./Scan";
 import Search from "./Search";
@@ -142,6 +143,7 @@ async function init() {
 
     Search.init();
     ScanInit();
+    LogsInit();
     Realms.registerProductCallback(product => {
         Detail.hide();
         Search.hide();

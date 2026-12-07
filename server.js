@@ -1,3 +1,5 @@
+const LogBuffer = require('./log-buffer');
+LogBuffer.install();
 const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
@@ -752,6 +754,13 @@ async function handleApi(req, res, pathname) {
             const result = await Scan.rebuildDealsNow(body.region);
             clearRealmCaches();
             return sendJson(res, 200, result);
+        }
+
+        if (pathname === '/api/logs' && (req.method === 'GET' || req.method === 'HEAD')) {
+            const urlObj = new URL(req.url, `http://localhost:${PORT}`);
+            const since = parseInt(urlObj.searchParams.get('since') || '0', 10) || 0;
+            const limit = parseInt(urlObj.searchParams.get('limit') || '1500', 10) || 1500;
+            return sendJson(res, 200, LogBuffer.getSince(since, limit));
         }
 
         if (pathname === '/api/scan/status' && (req.method === 'GET' || req.method === 'HEAD')) {

@@ -15,6 +15,11 @@ const serveJsonDir = {
     apply: 'serve',
     configureServer(server) {
         server.middlewares.use('/json', (req, res, next) => {
+            // Realm lists live in backend/realms and are served by the backend (proxied).
+            if ((req.url ?? '').startsWith('/realms/')) {
+                next();
+                return;
+            }
             const filePath = path.join(process.cwd(), 'json', req.url ?? '');
 
             // Prevent path traversal outside the json dir
@@ -44,10 +49,9 @@ export default defineConfig({
     publicDir: 'public',
     server: {
         proxy: {
-            '/data': {
-                target: 'https://undermine.exchange',
-                changeOrigin: true
-            },
+            '/data': { target: 'http://localhost:3000', changeOrigin: true },
+            '/api': { target: 'http://localhost:3000', changeOrigin: true },
+            '/json/realms': { target: 'http://localhost:3000', changeOrigin: true },
             '/account': {
                 target: 'http://localhost:8011',
                 changeOrigin: true,

@@ -4,6 +4,7 @@ const path = require('path');
 const zlib = require('zlib');
 const {promisify} = require('util');
 const {fork} = require('child_process');
+const LogBuffer = require('./log-buffer');
 const {getCpuCount, getDefaultConcurrency, mapPool} = require('./backend/src/pool');
 const BNet = require('./backend/src/battlenet');
 const Categories = require('./backend/src/categories');
@@ -67,6 +68,12 @@ const FOREVER_HOUSES_BY_RULESET_FACTION = (() => {
     }
     return map;
 })();
+// Children must not inherit --watch (node --watch server.js): its IPC "watch:require" messages break the scanner.
+const CHILD_EXEC_ARGV = process.execArgv.filter(a => !a.startsWith("--watch"));
+
+const CHILD_ENV = {...process.env};
+delete CHILD_ENV.WATCH_REPORT_DEPENDENCIES;
+
 const DEFAULT_AUTO_SCAN = {
     mode: 'notify',
     intervalMin: 15,
@@ -355,6 +362,14 @@ function isRunning() {
     return !!child;
 }
 
+function autoLog(region, msg) {
+    console.log(`[auto-scan] ${new Date().toLocaleTimeString('en-GB')} [${region.toUpperCase()}] ${msg}`);
+}
+
+function fmtAt(ms) {
+    return ms ? new Date(ms).toLocaleTimeString('en-GB') : 'none';
+}
+
 function formatAutoStatus(region) {
     const st = autoStateByRegion[region];
     const isEnvOverride = autoMinutes > 0 && region === api.REGION_US;
@@ -536,7 +551,8 @@ async function start({region: rawRegion, realms, commodities, concurrency, histo
         realms: {},
     };
 
-    const proc = fork(MAIN_JS, args, {cwd: path.join(ROOT_DIR, 'backend')});
+    const proc = fork(MAIN_JS, args, {cwd: path.join(ROOT_DIR, 'backend'), execArgv: CHILD_EXEC_ARGV, env: CHILD_ENV, silent: true});
+    LogBuffer.pipeChild(proc);
     child = proc;
     let killTimer = null;
 
@@ -606,7 +622,8 @@ async function start({region: rawRegion, realms, commodities, concurrency, histo
 
 function rebuildDeals(region = api.REGION_US) {
     return new Promise((resolve, reject) => {
-        const proc = fork(MAIN_JS, ['deals', region], {cwd: path.join(ROOT_DIR, 'backend')});
+        const proc = fork(MAIN_JS, ['deals', region], {cwd: path.join(ROOT_DIR, 'backend'), execArgv: CHILD_EXEC_ARGV, env: CHILD_ENV, silent: true});
+        LogBuffer.pipeChild(proc);
         proc.on('error', reject);
         proc.on('exit', (code, signal) => {
             if (code === 0) {
@@ -1168,12 +1185,14 @@ async function scheduleRegion(region) {
     if (!api.hasCredentials()) {
         st.nextAt = null;
         st.lastProbeOutcome = 'no-credentials';
+        autoLog(region, 'Cycle STOPPED: no Battle.net credentials.');
         return;
     }
 
     if (!scannedIds.length) {
         st.nextAt = null;
         st.lastProbeOutcome = 'no-data';
+        autoLog(region, 'Cycle STOPPED: no scanned sentinel data to compare against (scan once manually to restart it).');
         return;
     }
 
@@ -1181,8 +1200,10 @@ async function scheduleRegion(region) {
     const nextAt = computeRegionNextProbeAt(st, scannedIds, states, now);
     st.nextAt = nextAt;
     if (!nextAt) {
+        autoLog(region, 'Cycle STOPPED: could not compute the next probe time.');
         return;
     }
+    autoLog(region, `Next probe at ${fmtAt(nextAt)} (${scannedIds.length} sentinel house(s)).`);
 
     const delayMs = Math.max(50, nextAt - now);
     st.timer = setTimeout(() => {
@@ -1212,6 +1233,7 @@ async function probeRegion(region, {manual = false} = {}) {
     if (!getProductAvailability()[product]?.available) {
         st.lastProbeOutcome = 'no-data';
         st.nextAt = null;
+        autoLog(region, `Cycle STOPPED: probe found no catalog data for ${product}.`);
         if (manual) {
             throw new ApiError(400, `Missing catalog data for ${product}.`);
         }
@@ -1221,6 +1243,7 @@ async function probeRegion(region, {manual = false} = {}) {
     if (!api.hasCredentials()) {
         st.lastProbeOutcome = 'no-credentials';
         st.nextAt = null;
+        autoLog(region, 'Cycle STOPPED: probe found no Battle.net credentials.');
         if (manual) {
             throw new ApiError(400, 'Missing Battle.net credentials (BATTLE_NET_KEY / BATTLE_NET_SECRET).');
         }
@@ -1252,6 +1275,7 @@ async function probeRegion(region, {manual = false} = {}) {
     if (!scannedIds.length) {
         st.lastProbeOutcome = 'no-data';
         st.nextAt = null;
+        autoLog(region, 'Cycle STOPPED: probe found no scanned sentinel data (scan once manually to restart it).');
         if (manual) {
             throw new ApiError(400, 'No scanned sentinel data exists yet to compare against.');
         }
@@ -1293,6 +1317,7 @@ async function probeRegion(region, {manual = false} = {}) {
 
         const now = Date.now();
         st.lastProbeAt = now;
+        autoLog(region, `Probe done: ${detectedHouses.length} updated, ${errorCount} error(s) of ${scannedIds.length} house(s)${firstError ? ' (first error: ' + firstError + ')' : ''}.`);
 
         if (detectedHouses.length > 0) {
             detectedHouses.sort((a, b) => a - b);
