@@ -39,6 +39,12 @@ const CANCEL_GRACE_MS = 90 * 1000;
 const CPU_COUNT = getCpuCount();
 const DEFAULT_CONCURRENCY = getDefaultConcurrency();
 const PROBE_CONCURRENCY = 3;
+// Hard cap per house probe (covers token fetch + both index probes), so a hung request
+// can never leave the region stuck with probing=true.
+const PROBE_HOUSE_TIMEOUT_MS = 60 * 1000;
+// A probe running longer than this is considered dead and is discarded.
+const PROBE_STALE_MS = 5 * 60 * 1000;
+const PROBE_RETRY_MS = 60 * 1000;
 const ALLOWED_INTERVAL_MINS = [5, 10, 15, 30, 60];
 const ACTIVE_FOREVER_RULESETS = Constants.FOREVER_RULESETS
     .filter(r => !r.upcoming)
@@ -138,6 +144,7 @@ function createAutoRegionState(region) {
         lastChangeAt: null,
         lastError: null,
         probing: false,
+        probingSince: null,
         sentinelIds: [],
         pendingUpdate: null,
         deferredAutoScan: false,
@@ -1205,11 +1212,25 @@ async function scheduleRegion(region) {
     }
     autoLog(region, `Next probe at ${fmtAt(nextAt)} (${scannedIds.length} sentinel house(s)).`);
 
-    const delayMs = Math.max(50, nextAt - now);
+    armProbeTimer(region, Math.max(50, nextAt - now));
+}
+
+/**
+ * Arms the region's probe timer. If the probe throws before it can reschedule itself,
+ * a retry is armed so the auto-scan cycle never dies silently.
+ */
+function armProbeTimer(region, delayMs) {
+    const st = autoStateByRegion[region];
+    clearRegionTimer(st);
+    st.nextAt = Date.now() + delayMs;
     st.timer = setTimeout(() => {
         st.timer = null;
         probeRegion(region, {manual: false}).catch(err => {
             console.error(`[auto-scan] Error inesperado en sondeo [${region.toUpperCase()}]:`, err?.message ?? err);
+            if (autoStarted && !st.timer && !st.probing) {
+                autoLog(region, `Probe failed unexpectedly; retrying in ${PROBE_RETRY_MS / 1000}s.`);
+                armProbeTimer(region, PROBE_RETRY_MS);
+            }
         });
     }, delayMs);
     if (typeof st.timer.unref === 'function') {
@@ -1217,14 +1238,31 @@ async function scheduleRegion(region) {
     }
 }
 
+function withTimeout(promise, ms, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function probeRegion(region, {manual = false} = {}) {
     const st = autoStateByRegion[region];
     if (!st) {
         return null;
     }
+    if (st.probing && st.probingSince && Date.now() - st.probingSince > PROBE_STALE_MS) {
+        autoLog(region, `Previous probe stuck for ${Math.round((Date.now() - st.probingSince) / 1000)}s; discarding it.`);
+        st.probing = false;
+        st.probingSince = null;
+    }
     if (st.probing) {
         if (manual) {
             throw new ApiError(409, 'An automatic check is already in progress.');
+        }
+        // The running probe reschedules when it finishes; keep a fallback in case it never does.
+        if (autoStarted && !st.timer) {
+            armProbeTimer(region, PROBE_RETRY_MS);
         }
         return formatAutoStatus(region);
     }
@@ -1283,6 +1321,8 @@ async function probeRegion(region, {manual = false} = {}) {
     }
 
     st.probing = true;
+    st.probingSince = Date.now();
+    const probeToken = st.probingSince;
     clearRegionTimer(st);
 
     const detectedHouses = [];
@@ -1294,7 +1334,11 @@ async function probeRegion(region, {manual = false} = {}) {
         await mapPool(scannedIds, async (houseId) => {
             const state = states[houseId];
             try {
-                const res = await probeHouse(region, houseId, state.snapshot);
+                const res = await withTimeout(
+                    probeHouse(region, houseId, state.snapshot),
+                    PROBE_HOUSE_TIMEOUT_MS,
+                    `Probe of house ${houseId}`,
+                );
                 st.lastProbeByHouse[houseId] = Date.now();
                 if (res.updated) {
                     detectedHouses.push(houseId);
@@ -1395,9 +1439,18 @@ async function probeRegion(region, {manual = false} = {}) {
             }
         }
     } finally {
-        st.probing = false;
-        if (autoStarted) {
-            await scheduleRegion(region);
+        // A stale probe that was discarded must not clobber the state of a newer one.
+        if (st.probingSince === probeToken) {
+            st.probing = false;
+            st.probingSince = null;
+            if (autoStarted) {
+                try {
+                    await scheduleRegion(region);
+                } catch (err) {
+                    autoLog(region, `Could not schedule next probe (${err?.message ?? err}); retrying in ${PROBE_RETRY_MS / 1000}s.`);
+                    armProbeTimer(region, PROBE_RETRY_MS);
+                }
+            }
         }
     }
 

@@ -48,6 +48,11 @@ function loadCredentialsFileIfNeeded() {
 
 const MAX_HTTP_SOCKETS = 12;
 const MAX_FETCH_ATTEMPTS = 6;
+// Without a timeout axios waits forever on a stalled socket (e.g. a dead keep-alive connection).
+// These are idle timeouts: a large download that keeps receiving data is not cut off.
+const PROBE_TIMEOUT_MS = 20 * 1000;
+const FETCH_TIMEOUT_MS = 120 * 1000;
+const TOKEN_TIMEOUT_MS = 30 * 1000;
 const httpsAgent = new https.Agent({keepAlive: true, maxSockets: MAX_HTTP_SOCKETS});
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -201,6 +206,7 @@ module.exports = function () {
             params,
             url,
             responseType: 'stream',
+            timeout: PROBE_TIMEOUT_MS,
             validateStatus: (status) => status < 400,
             ...(url.startsWith('https:') ? {httpsAgent} : {}),
         });
@@ -257,6 +263,7 @@ module.exports = function () {
             headers: headers,
             params: params,
             url: url,
+            timeout: FETCH_TIMEOUT_MS,
             validateStatus: (status) => status < 400,
             ...(url.startsWith('https:') ? {httpsAgent} : {}),
         });
@@ -443,6 +450,7 @@ module.exports = function () {
                 accept: 'application/json',
             },
             method: 'POST',
+            timeout: TOKEN_TIMEOUT_MS,
             url: process.env.BATTLE_NET_OAUTH_URL || 'https://us.battle.net/oauth/token',
         });
 
